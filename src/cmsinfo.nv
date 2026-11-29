@@ -111,12 +111,9 @@ pub fn digested_verify(d: CmsDigested, detached: ?Bytes) -> Result<Bytes, CmsErr
                 Some(x) =>
                     body = bytes.clone(x)
     let want = cmscrypto.digest_of(d.digest_alg, body)!
-    if not digest_equal(want, d.digest)
+    if want != d.digest
         return Err(CmsAuthFailed)
     Ok(body)
-
-fn digest_equal(a: Bytes, b: Bytes) -> Bool
-    bytes.to_hex(a) == bytes.to_hex(b)
 
 // A ContentInfo of type digested-data over `payload`, with the content
 // encapsulated unless `detach`.
