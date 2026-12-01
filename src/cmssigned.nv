@@ -84,12 +84,88 @@ pub struct CmsSigned
     crls: [Bytes]
     signers: [CmsSigner]
 
+// ── chaining ─────────────────────────────────────────────────────────
+
+// The answer of `r` handed to the next step `f`, or the refusal of `r`.  A
+// chain of steps written with it propagates once, where each step written
+// with `!` propagates on its own.
+fn and_then<T, U>(r: Result<T, CmsError>, f: fn(T) -> Result<U, CmsError>) -> Result<U, CmsError>
+    match r
+        Err(e) => Err(e)
+        Ok(v)  => f(v)
+
+// Two independent steps.  Both read a value that is already in memory or
+// build one from arguments, and none has an effect, so the second is
+// evaluated whether or not the first refuses; the answer is the first
+// refusal, as with `!` in order.
+fn both<A, B>(a: Result<A, CmsError>, b: Result<B, CmsError>) -> Result<(A, B), CmsError>
+    match a
+        Err(e) => Err(e)
+        Ok(x)  =>
+            match b
+                Err(e) => Err(e)
+                Ok(y)  => Ok((x, y))
+
+// ── reading helpers ──────────────────────────────────────────────────
+
+// The OBJECT IDENTIFIER at member `i` of `kids`, as dotted text.
+fn oid_at(kids: [DerNode], i: Int, what: Str) -> Result<Str, CmsError>
+    and_then(cmsder.member(kids, i, what), cmsder.oid_text)
+
+// The octets of the OCTET STRING at member `i` of `kids`.
+fn octets_at(kids: [DerNode], i: Int, what: Str) -> Result<Bytes, CmsError>
+    and_then(cmsder.member(kids, i, what), cmsder.octets)
+
+// The INTEGER at member `i` of `kids`.
+fn int_at(kids: [DerNode], i: Int, what: Str) -> Result<Int, CmsError>
+    and_then(cmsder.member(kids, i, what), cmsder.int_value)
+
+// The AlgorithmIdentifier at member `i` of `kids`.
+fn alg_at(kids: [DerNode], i: Int, what: Str) -> Result<DerAlg, CmsError>
+    and_then(cmsder.member(kids, i, what), cmsder.alg_of)
+
+// The members of the constructed value at member `i` of `kids`.
+fn kids_at(kids: [DerNode], i: Int, what: Str) -> Result<[DerNode], CmsError>
+    and_then(cmsder.member(kids, i, what), cmsder.children)
+
+// The octets of the first member of the constructed value `n`.
+fn first_octets(n: DerNode, what: Str) -> Result<Bytes, CmsError>
+    and_then(and_then(cmsder.children(n), kids => cmsder.member(kids, 0, what)), cmsder.octets)
+
+// The AlgorithmIdentifier that is the first member of the value `n`.
+fn alg_in(n: DerNode, what: Str) -> Result<DerAlg, CmsError>
+    and_then(cmsder.children(n), kids => alg_at(kids, 0, what))
+
+// The INTEGER that is the first member of the value `n`.
+fn int_in(n: DerNode, what: Str) -> Result<Int, CmsError>
+    and_then(cmsder.children(n), kids => int_at(kids, 0, what))
+
+// The issuer and the serial number inside an IssuerAndSerialNumber.
+fn issuer_serial(sid: DerNode) -> Result<(DerNode, DerNode), CmsError>
+    and_then(cmsder.children(sid),
+        parts => both(cmsder.member(parts, 0, "the issuer"), cmsder.member(parts, 1, "the serial number")))
+
+// The members of `top`, refused unless it is a SEQUENCE.
+fn seq_members(top: DerNode, what: Str) -> Result<[DerNode], CmsError>
+    and_then(cmsder.expect(top, 16, what), cmsder.children)
+
+// The members of the SignedData in `src`.
+fn signed_kids(src: Bytes) -> Result<[DerNode], CmsError>
+    and_then(and_then(cmsinfo.read(src), info => cmsinfo.content_of(info, OID_SIGNED_DATA)),
+        sd => seq_members(sd, "the SignedData"))
+
+// The type and the values of an attribute: the type at member 0 and the
+// SET at member 1.
+fn attr_head(n: DerNode) -> Result<(Str, DerNode), CmsError>
+    and_then(cmsder.children(n),
+        kids => both(oid_at(kids, 0, "the attribute type"), cmsder.member(kids, 1, "the attribute values")))
+
 // ── reading ──────────────────────────────────────────────────────────
 
 fn attr_read(n: DerNode) -> Result<CmsAttr, CmsError>
-    let kids = cmsder.children(n)!
-    let o = cmsder.oid_text(cmsder.member(kids, 0, "the attribute type")!)!
-    let set = cmsder.member(kids, 1, "the attribute values")!
+    let head = attr_head(n)!
+    let o = head.0
+    let set = head.1
     if not cmsder.is_universal(set, 17)
         return Err(CmsMalformed("the attribute values are a SET"))
     var vs: [Bytes] = []
@@ -99,20 +175,20 @@ fn attr_read(n: DerNode) -> Result<CmsAttr, CmsError>
 
 fn signer_read(n: DerNode) -> Result<CmsSigner, CmsError>
     let kids = cmsder.children(n)!
-    let v = cmsder.int_value(cmsder.member(kids, 0, "the version")!)!
+    let v = int_at(kids, 0, "the version")!
     let sid = cmsder.member(kids, 1, "the signer identifier")!
     var issuer = bytes.zeros(0)
     var serial = bytes.zeros(0)
     var ski = bytes.zeros(0)
     if cmsder.is_universal(sid, 16)
-        let parts = cmsder.children(sid)!
-        issuer = cmsder.raw(cmsder.member(parts, 0, "the issuer")!)
-        serial = cmsder.content(cmsder.member(parts, 1, "the serial number")!)
+        let ids = issuer_serial(sid)!
+        issuer = cmsder.raw(ids.0)
+        serial = cmsder.content(ids.1)
     else if cmsder.is_context(sid, 0)
         ski = cmsder.octets(sid)!
     else
         return Err(CmsMalformed("the signer identifier"))
-    let dalg = cmsder.alg_of(cmsder.member(kids, 2, "the digest algorithm")!)!
+    let dalg = alg_at(kids, 2, "the digest algorithm")!
     var at = 3
     var raw: ?Bytes = None
     var attrs: [CmsAttr] = []
@@ -124,30 +200,27 @@ fn signer_read(n: DerNode) -> Result<CmsSigner, CmsError>
             let parsed = attr_read(a)!
             list.push(attrs, parsed)
         at = 4
-    let salg = cmsder.alg_of(cmsder.member(kids, at, "the signature algorithm")!)!
-    let sig = cmsder.octets(cmsder.member(kids, at + 1, "the signature")!)!
+    let tail = both(alg_at(kids, at, "the signature algorithm"), octets_at(kids, at + 1, "the signature"))!
+    let salg = tail.0
+    let sig = tail.1
     Ok(CmsSigner { version: v, issuer: issuer, serial: serial, ski: ski, digest_alg: dalg.oid,
                    attrs_raw: raw, attrs: attrs, sig_alg: salg.oid, sig_params: salg.params, signature: sig })
 
 // Read a ContentInfo of type signed-data.
 pub fn read(src: Bytes) -> Result<CmsSigned, CmsError> []
-    let info = cmsinfo.read(src)!
-    let sd = cmsder.expect(cmsinfo.content_of(info, OID_SIGNED_DATA)!, 16, "the SignedData")!
-    let kids = cmsder.children(sd)!
-    let v = cmsder.int_value(cmsder.member(kids, 0, "the version")!)!
-    let algs_set = cmsder.member(kids, 1, "the digest algorithms")!
+    let kids = signed_kids(src)!
+    let v = int_at(kids, 0, "the version")!
     var algs: [Str] = []
-    for a in cmsder.children(algs_set)!
+    for a in kids_at(kids, 1, "the digest algorithms")!
         let parsed = cmsder.alg_of(a)!
         list.push(algs, parsed.oid)
-    let eci = cmsder.children(cmsder.member(kids, 2, "the encapsulated content")!)!
-    let ct = cmsder.oid_text(cmsder.member(eci, 0, "the content type")!)!
+    let eci = kids_at(kids, 2, "the encapsulated content")!
+    let ct = oid_at(eci, 0, "the content type")!
     var body: ?Bytes = None
     if list.len(eci) > 1
         if not cmsder.is_context(eci[1], 0)
             return Err(CmsMalformed("the content is under [0]"))
-        let inner = cmsder.children(eci[1])!
-        body = Some(cmsder.octets(cmsder.member(inner, 0, "the content")!)!)
+        body = Some(first_octets(eci[1], "the content")!)
     var at = 3
     var certs: [Bytes] = []
     var crls: [Bytes] = []
@@ -228,6 +301,12 @@ fn attr_value(s: CmsSigner, oid: Str) -> Result<DerNode, CmsError>
         return Err(CmsBadAttribute("${oid} is required"))
     cmsder.root(found[0])
 
+fn attr_octets(s: CmsSigner, oid: Str) -> Result<Bytes, CmsError>
+    and_then(attr_value(s, oid), cmsder.octets)
+
+fn attr_oid(s: CmsSigner, oid: Str) -> Result<Str, CmsError>
+    and_then(attr_value(s, oid), cmsder.oid_text)
+
 // The signing time attribute as the text of its value (`YYMMDDHHMMSSZ` for
 // a UTCTime), or `None` when the signer has none.
 pub fn signing_time(sd: CmsSigned, i: Int) -> Result<?Str, CmsError> []
@@ -245,10 +324,10 @@ fn signed_bytes(sd: CmsSigned, s: CmsSigner, content: Bytes) -> Result<Bytes, Cm
         None      => Ok(bytes.clone(content))
         Some(raw) =>
             let want = cmscrypto.digest_of(s.digest_alg, content)!
-            let got = cmsder.octets(attr_value(s, OID_MESSAGE_DIGEST)!)!
+            let got = attr_octets(s, OID_MESSAGE_DIGEST)!
             if not digest.ct_eq(want, got)
                 return Err(CmsAuthFailed)
-            let ct = cmsder.oid_text(attr_value(s, OID_CONTENT_TYPE)!)!
+            let ct = attr_oid(s, OID_CONTENT_TYPE)!
             if ct != sd.content_type
                 return Err(CmsBadAttribute("the content type attribute is ${ct}, the content is ${sd.content_type}"))
             Ok(bytes.concat([bytes.u8(49), bytes.slice(raw, 1, bytes.len(raw))]))
@@ -260,14 +339,23 @@ fn rsa_hash(alg: Str) -> Result<RsaHash, CmsError>
         return Ok(RsaHash.Sha384)
     Err(CmsNotImplemented("RSA with the digest ${alg}: rsa-nv verifies SHA-256 and SHA-384"))
 
+// The members of the one value that `src` holds.
+fn root_kids(src: Bytes) -> Result<[DerNode], CmsError>
+    and_then(cmsder.root(src), cmsder.children)
+
+fn content_ok(n: DerNode) -> Result<Bytes, CmsError>
+    Ok(cmsder.content(n))
+
+// The content octets of the value at member `i` of `kids`.
+fn content_at(kids: [DerNode], i: Int, what: Str) -> Result<Bytes, CmsError>
+    and_then(cmsder.member(kids, i, what), content_ok)
+
 fn rsa_key(spki: AsnSubjectPublicKeyInfo) -> Result<RsaPublicKey, CmsError>
     if asn1oid.oid_text(spki.algorithm.algorithm) != OID_RSA_ENCRYPTION
         return Err(CmsBadKey("the certificate's key is not an RSA key"))
-    let top = cmsder.root(spki.public_key.data)!
-    let kids = cmsder.children(top)!
-    let n = cmsder.content(cmsder.member(kids, 0, "the modulus")!)
-    let e = cmsder.content(cmsder.member(kids, 1, "the exponent")!)
-    match rsa.public_key_from_bytes(n, e)
+    let kids = root_kids(spki.public_key.data)!
+    let ne = both(content_at(kids, 0, "the modulus"), content_at(kids, 1, "the exponent"))!
+    match rsa.public_key_from_bytes(ne.0, ne.1)
         Err(err) => Err(CmsBadKey(err.message()))
         Ok(k)    => Ok(k)
 
@@ -283,16 +371,18 @@ fn pss_params(s: CmsSigner) -> Result<RsaHash, CmsError>
             var salt = 20
             for k in cmsder.children(p)!
                 if cmsder.is_context(k, 0)
-                    hash_oid = cmsder.alg_of(cmsder.member(cmsder.children(k)!, 0, "the PSS hash")!)!.oid
+                    let ha = alg_in(k, "the PSS hash")!
+                    hash_oid = ha.oid
                 if cmsder.is_context(k, 1)
-                    let m = cmsder.alg_of(cmsder.member(cmsder.children(k)!, 0, "the mask generation function")!)!
+                    let m = alg_in(k, "the mask generation function")!
                     match m.params
                         None     =>
                             return Err(CmsMalformed("the MGF1 parameters"))
                         Some(mp) =>
-                            mgf_hash = cmsder.alg_of(mp)!.oid
+                            let mh = cmsder.alg_of(mp)!
+                            mgf_hash = mh.oid
                 if cmsder.is_context(k, 2)
-                    salt = cmsder.int_value(cmsder.member(cmsder.children(k)!, 0, "the salt length")!)!
+                    salt = int_in(k, "the salt length")!
             let h = rsa_hash(hash_oid)!
             if mgf_hash != hash_oid
                 return Err(CmsNotImplemented("RSASSA-PSS with a mask hash other than the message hash"))
@@ -383,6 +473,16 @@ fn content_for(sd: CmsSigned, detached: ?Bytes) -> Result<Bytes, CmsError>
                 None    => Err(CmsNoContent)
                 Some(x) => Ok(bytes.clone(x))
 
+// The check of the signature under the algorithm the SignerInfo names.
+fn verify_by(s: CmsSigner, spki: AsnSubjectPublicKeyInfo, input: Bytes) -> Result<Unit, CmsError>
+    if is_rsa_alg(s.sig_alg)
+        return verify_rsa(s, spki, input)
+    if is_ecdsa_alg(s.sig_alg)
+        return verify_ecdsa(s, spki, input)
+    if s.sig_alg == OID_ED25519
+        return verify_ed25519(s, spki, input)
+    Err(CmsUnsupportedAlg(s.sig_alg))
+
 // Check signer `i` against the DER certificate `cert` and answer the
 // content.  The certificate is the caller's choice: `find_certificate`
 // picks the included one a SignerInfo names, and a chain to a trust anchor
@@ -395,16 +495,8 @@ pub fn verify(sd: CmsSigned, i: Int, cert: Bytes, detached: ?Bytes) -> Result<By
     let input = signed_bytes(sd, s, content)!
     let c = cert_of(cert)!
     let spki = c.public_key
-    if is_rsa_alg(s.sig_alg)
-        verify_rsa(s, spki, input)!
-        return Ok(content)
-    if is_ecdsa_alg(s.sig_alg)
-        verify_ecdsa(s, spki, input)!
-        return Ok(content)
-    if s.sig_alg == OID_ED25519
-        verify_ed25519(s, spki, input)!
-        return Ok(content)
-    Err(CmsUnsupportedAlg(s.sig_alg))
+    verify_by(s, spki, input)!
+    Ok(content)
 
 // Check signer `i` against the certificate the message carries for it.
 pub fn verify_embedded(sd: CmsSigned, i: Int, detached: ?Bytes) -> Result<Bytes, CmsError> []
@@ -457,8 +549,25 @@ fn sign_ecdsa(secret: Bytes, input: Bytes) -> Result<Bytes, CmsError>
                     Ok(cmsder.seq([cmsder.int_bytes(bytes.slice(raw, 0, 32)),
                         cmsder.int_bytes(bytes.slice(raw, 32, 64))]))
 
+fn attribute_seq(o: Bytes, value: Bytes) -> Result<Bytes, CmsError>
+    Ok(cmsder.seq([o, cmsder.set_of([value])]))
+
 fn attribute(oid: Str, value: Bytes) -> Result<Bytes, CmsError>
-    Ok(cmsder.seq([cmsder.oid(oid)!, cmsder.set_of([value])]))
+    and_then(cmsder.oid(oid), o => attribute_seq(o, value))
+
+// The content-type attribute for `content_type`.
+fn content_type_attr(content_type: Str) -> Result<Bytes, CmsError>
+    and_then(cmsder.oid(content_type), o => attribute(OID_CONTENT_TYPE, o))
+
+// The message-digest attribute: the digest of `content` under `dalg`.
+fn digest_attr(dalg: Str, content: Bytes) -> Result<Bytes, CmsError>
+    and_then(cmscrypto.digest_of(dalg, content), d => attribute(OID_MESSAGE_DIGEST, cmsder.oct(d)))
+
+// The signature of `input` under the key of the signer's scheme.
+fn sign_scheme(sp: CmsSignerSpec, input: Bytes) -> Result<Bytes, CmsError>
+    if sp.scheme == 0
+        return sign_ed25519(sp.secret, input)
+    sign_ecdsa(sp.secret, input)
 
 fn signer_write(sp: CmsSignerSpec, content_type: Str, content: Bytes) -> Result<Bytes, CmsError>
     if sp.scheme != 0 and sp.scheme != 1
@@ -488,19 +597,15 @@ fn signer_write(sp: CmsSignerSpec, content_type: Str, content: Bytes) -> Result<
     var parts: [Bytes] = [cmsder.int_u(version), sid, cmsder.alg_id(dalg, None)!]
     var input = bytes.clone(content)
     if sp.attributes
-        var attrs: [Bytes] = [attribute(OID_CONTENT_TYPE, cmsder.oid(content_type)!)!,
-                              attribute(OID_MESSAGE_DIGEST, cmsder.oct(cmscrypto.digest_of(dalg, content)!))!]
+        let two = both(content_type_attr(content_type), digest_attr(dalg, content))!
+        var attrs: [Bytes] = [bytes.clone(two.0), bytes.clone(two.1)]
         if sp.signing_time >= 0
             list.push(attrs, attribute(OID_SIGNING_TIME, cmsder.utc_time(sp.signing_time))!)
         let as_set = cmsder.set_of(attrs)
         input = bytes.clone(as_set)
         list.push(parts, bytes.concat([bytes.u8(160), bytes.slice(as_set, 1, bytes.len(as_set))]))
     list.push(parts, cmsder.alg_id(salg, None)!)
-    var sig = bytes.zeros(0)
-    if sp.scheme == 0
-        sig = sign_ed25519(sp.secret, input)!
-    else
-        sig = sign_ecdsa(sp.secret, input)!
+    let sig = sign_scheme(sp, input)!
     list.push(parts, cmsder.oct(sig))
     Ok(cmsder.seq(parts))
 
@@ -515,17 +620,23 @@ pub fn sign(content: Bytes, detach: Bool, signers: [CmsSignerSpec]) -> Result<By
     var certs: [Bytes] = []
     var version = 1
     for sp in signers
-        let si = signer_write(sp, OID_DATA, content)!
-        list.push(infos, bytes.clone(si))
-        list.push(algs, cmsder.alg_id(digest_for(sp.scheme), None)!)
+        let pair = both(signer_write(sp, OID_DATA, content), cmsder.alg_id(digest_for(sp.scheme), None))!
+        list.push(infos, bytes.clone(pair.0))
+        list.push(algs, bytes.clone(pair.1))
         list.push(certs, bytes.clone(sp.cert))
         if sp.by_ski
             version = 3
-    var eci = cmsder.seq([cmsder.oid(OID_DATA)!])
+    let data = cmsder.oid(OID_DATA)!
+    var eci = cmsder.seq([data])
     if not detach
-        eci = cmsder.seq([cmsder.oid(OID_DATA)!, cmsder.ctx(0, cmsder.oct(content))])
+        eci = cmsder.seq([data, cmsder.ctx(0, cmsder.oct(content))])
     let body = cmsder.seq([cmsder.int_u(version), cmsder.set_of(algs), eci,
                            cmsder.ctx(0, bytes.concat(certs)), cmsder.set_of(infos)])
+    cmsinfo.write(OID_SIGNED_DATA, body)
+
+fn certs_only_info(data: Bytes, certs: [Bytes]) -> Result<Bytes, CmsError>
+    let body = cmsder.seq([cmsder.int_u(1), cmsder.set_of([]), cmsder.seq([data]),
+                           cmsder.ctx(0, bytes.concat(certs)), cmsder.set_of([])])
     cmsinfo.write(OID_SIGNED_DATA, body)
 
 // The degenerate SignedData that carries certificates only (the PKCS #7
@@ -533,6 +644,4 @@ pub fn sign(content: Bytes, detach: Bool, signers: [CmsSignerSpec]) -> Result<By
 pub fn certs_only_write(certs: [Bytes]) -> Result<Bytes, CmsError> []
     if list.len(certs) == 0
         return Err(CmsMalformed("a certificate bag holds at least one certificate"))
-    let body = cmsder.seq([cmsder.int_u(1), cmsder.set_of([]), cmsder.seq([cmsder.oid(OID_DATA)!]),
-                           cmsder.ctx(0, bytes.concat(certs)), cmsder.set_of([])])
-    cmsinfo.write(OID_SIGNED_DATA, body)
+    and_then(cmsder.oid(OID_DATA), data => certs_only_info(data, certs))

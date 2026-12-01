@@ -74,18 +74,74 @@ fn blank(kind: Int) -> CmsRecipient
     CmsRecipient { kind: kind, key_id: nothing(), issuer: nothing(), serial: nothing(), alg: "",
                    alg_params: None, kdf: "", kdf_params: None, encrypted_key: nothing() }
 
-fn key_alg(n: DerNode) -> Result<DerAlg, CmsError>
-    cmsder.alg_of(n)
+// ── chaining ─────────────────────────────────────────────────────────
+
+// The answer of `r` handed to the next step `f`, or the refusal of `r`.  A
+// chain of steps written with it propagates once, where each step written
+// with `!` propagates on its own.
+fn and_then<T, U>(r: Result<T, CmsError>, f: fn(T) -> Result<U, CmsError>) -> Result<U, CmsError>
+    match r
+        Err(e) => Err(e)
+        Ok(v)  => f(v)
+
+// Two independent steps.  Both read a value that is already in memory or
+// build one from arguments, and none has an effect, so the second is
+// evaluated whether or not the first refuses; the answer is the first
+// refusal, as with `!` in order.
+fn both<A, B>(a: Result<A, CmsError>, b: Result<B, CmsError>) -> Result<(A, B), CmsError>
+    match a
+        Err(e) => Err(e)
+        Ok(x)  =>
+            match b
+                Err(e) => Err(e)
+                Ok(y)  => Ok((x, y))
+
+// ── reading helpers ──────────────────────────────────────────────────
+
+// The OBJECT IDENTIFIER at member `i` of `kids`, as dotted text.
+fn oid_at(kids: [DerNode], i: Int, what: Str) -> Result<Str, CmsError>
+    and_then(cmsder.member(kids, i, what), cmsder.oid_text)
+
+// The octets of the OCTET STRING at member `i` of `kids`.
+fn octets_at(kids: [DerNode], i: Int, what: Str) -> Result<Bytes, CmsError>
+    and_then(cmsder.member(kids, i, what), cmsder.octets)
+
+// The INTEGER at member `i` of `kids`.
+fn int_at(kids: [DerNode], i: Int, what: Str) -> Result<Int, CmsError>
+    and_then(cmsder.member(kids, i, what), cmsder.int_value)
+
+// The AlgorithmIdentifier at member `i` of `kids`.
+fn alg_at(kids: [DerNode], i: Int, what: Str) -> Result<DerAlg, CmsError>
+    and_then(cmsder.member(kids, i, what), cmsder.alg_of)
+
+// The members of the constructed value at member `i` of `kids`.
+fn kids_at(kids: [DerNode], i: Int, what: Str) -> Result<[DerNode], CmsError>
+    and_then(cmsder.member(kids, i, what), cmsder.children)
+
+// The key encryption algorithm at member `i` of `kids` and the encrypted
+// key after it.
+fn key_enc_at(kids: [DerNode], i: Int) -> Result<(DerAlg, Bytes), CmsError>
+    both(alg_at(kids, i, "the key encryption algorithm"), octets_at(kids, i + 1, "the encrypted key"))
+
+// The issuer and the serial number inside an IssuerAndSerialNumber.
+fn issuer_serial(rid: DerNode) -> Result<(DerNode, DerNode), CmsError>
+    and_then(cmsder.children(rid),
+        parts => both(cmsder.member(parts, 0, "the issuer"), cmsder.member(parts, 1, "the serial number")))
+
+// The key identifier inside the KEK identifier at member 1 of `kids`.
+fn kek_id_at(kids: [DerNode]) -> Result<Bytes, CmsError>
+    and_then(kids_at(kids, 1, "the KEK identifier"), kekid => octets_at(kekid, 0, "the key identifier"))
 
 fn ktri_read(n: DerNode) -> Result<CmsRecipient, CmsError>
     let kids = cmsder.children(n)!
     let rid = cmsder.member(kids, 1, "the recipient identifier")!
-    let alg = key_alg(cmsder.member(kids, 2, "the key encryption algorithm")!)!
-    let ek = cmsder.octets(cmsder.member(kids, 3, "the encrypted key")!)!
+    let enc = key_enc_at(kids, 2)!
+    let alg = enc.0
+    let ek = enc.1
     if cmsder.is_universal(rid, 16)
-        let parts = cmsder.children(rid)!
-        let issuer = cmsder.raw(cmsder.member(parts, 0, "the issuer")!)
-        let serial = cmsder.content(cmsder.member(parts, 1, "the serial number")!)
+        let ids = issuer_serial(rid)!
+        let issuer = cmsder.raw(ids.0)
+        let serial = cmsder.content(ids.1)
         return Ok(CmsRecipient { kind: 0, key_id: nothing(), issuer: issuer, serial: serial, alg: alg.oid,
                                  alg_params: alg.params, kdf: "", kdf_params: None, encrypted_key: ek })
     if cmsder.is_context(rid, 0)
@@ -95,10 +151,10 @@ fn ktri_read(n: DerNode) -> Result<CmsRecipient, CmsError>
 
 fn kekri_read(n: DerNode) -> Result<CmsRecipient, CmsError>
     let kids = cmsder.children(n)!
-    let kekid = cmsder.children(cmsder.member(kids, 1, "the KEK identifier")!)!
-    let id = cmsder.octets(cmsder.member(kekid, 0, "the key identifier")!)!
-    let alg = key_alg(cmsder.member(kids, 2, "the key encryption algorithm")!)!
-    let ek = cmsder.octets(cmsder.member(kids, 3, "the encrypted key")!)!
+    let id = kek_id_at(kids)!
+    let enc = key_enc_at(kids, 2)!
+    let alg = enc.0
+    let ek = enc.1
     Ok(CmsRecipient { kind: 2, key_id: id, issuer: nothing(), serial: nothing(), alg: alg.oid,
                       alg_params: alg.params, kdf: "", kdf_params: None, encrypted_key: ek })
 
@@ -110,12 +166,13 @@ fn pwri_read(n: DerNode) -> Result<CmsRecipient, CmsError>
     let first = cmsder.member(kids, at, "the key derivation algorithm")!
     if cmsder.is_context(first, 0)
         let d = cmsder.children(first)!
-        kdf = cmsder.oid_text(cmsder.member(d, 0, "the key derivation algorithm")!)!
+        kdf = oid_at(d, 0, "the key derivation algorithm")!
         if list.len(d) > 1
             kdf_params = Some(d[1])
         at = 2
-    let alg = key_alg(cmsder.member(kids, at, "the key encryption algorithm")!)!
-    let ek = cmsder.octets(cmsder.member(kids, at + 1, "the encrypted key")!)!
+    let enc = key_enc_at(kids, at)!
+    let alg = enc.0
+    let ek = enc.1
     Ok(CmsRecipient { kind: 3, key_id: nothing(), issuer: nothing(), serial: nothing(), alg: alg.oid,
                       alg_params: alg.params, kdf: kdf, kdf_params: kdf_params, encrypted_key: ek })
 
@@ -146,36 +203,54 @@ fn recipients_read(set: DerNode) -> Result<[CmsRecipient], CmsError>
 // The body of a ContentInfo of this type, as the members of its SEQUENCE
 // after the version, with an originatorInfo skipped.
 fn body_of(src: Bytes, want: Str) -> Result<[DerNode], CmsError>
-    let info = cmsinfo.read(src)!
-    let sd = cmsder.expect(cmsinfo.content_of(info, want)!, 16, "the message")!
-    cmsder.children(sd)
+    and_then(and_then(cmsinfo.read(src), info => cmsinfo.content_of(info, want)), sd => message_kids(sd))
+
+fn message_kids(sd: DerNode) -> Result<[DerNode], CmsError>
+    and_then(cmsder.expect(sd, 16, "the message"), cmsder.children)
+
+fn recipients_at(kids: [DerNode], i: Int) -> Result<[CmsRecipient], CmsError>
+    and_then(cmsder.member(kids, i, "the recipient infos"), recipients_read)
+
+fn eci_at(kids: [DerNode], i: Int) -> Result<CmsEci, CmsError>
+    and_then(cmsder.member(kids, i, "the EncryptedContentInfo"), cmsinfo.eci_read)
+
+// The recipients at member `i` of `kids` and the EncryptedContentInfo after
+// them.
+fn recipients_eci_at(kids: [DerNode], i: Int) -> Result<([CmsRecipient], CmsEci), CmsError>
+    both(recipients_at(kids, i), eci_at(kids, i + 1))
+
+// The members every EnvelopedData and AuthEnvelopedData opens with: the
+// version, the recipients and the EncryptedContentInfo, and where the
+// members after them start.
+struct EnvHead
+    version: Int
+    recipients: [CmsRecipient]
+    eci: CmsEci
+    next: Int
+
+fn head_read(kids: [DerNode]) -> Result<EnvHead, CmsError>
+    let v = int_at(kids, 0, "the version")!
+    var at = 1
+    if cmsder.is_context(cmsder.member(kids, 1, "the recipient infos")!, 0)
+        at = 2
+    let rest = recipients_eci_at(kids, at)!
+    Ok(EnvHead { version: v, recipients: rest.0, eci: rest.1, next: at + 2 })
 
 // Read a ContentInfo of type enveloped-data.
 pub fn enveloped_read(src: Bytes) -> Result<CmsEnveloped, CmsError> []
     let kids = body_of(src, OID_ENVELOPED_DATA)!
-    let v = cmsder.int_value(cmsder.member(kids, 0, "the version")!)!
-    var at = 1
-    if cmsder.is_context(cmsder.member(kids, 1, "the recipient infos")!, 0)
-        at = 2
-    let rs = recipients_read(cmsder.member(kids, at, "the recipient infos")!)!
-    let eci = cmsinfo.eci_read(cmsder.member(kids, at + 1, "the EncryptedContentInfo")!)!
-    Ok(CmsEnveloped { version: v, recipients: rs, eci: eci })
+    let h = head_read(kids)!
+    Ok(CmsEnveloped { version: h.version, recipients: h.recipients, eci: h.eci })
 
 // Read a ContentInfo of type auth-enveloped-data.  Authenticated
 // attributes are stated as not implemented.
 pub fn auth_read(src: Bytes) -> Result<CmsAuthEnveloped, CmsError> []
     let kids = body_of(src, OID_AUTH_ENVELOPED_DATA)!
-    let v = cmsder.int_value(cmsder.member(kids, 0, "the version")!)!
-    var at = 1
-    if cmsder.is_context(cmsder.member(kids, 1, "the recipient infos")!, 0)
-        at = 2
-    let rs = recipients_read(cmsder.member(kids, at, "the recipient infos")!)!
-    let eci = cmsinfo.eci_read(cmsder.member(kids, at + 1, "the EncryptedContentInfo")!)!
-    var next = at + 2
-    if list.len(kids) > next and cmsder.is_context(kids[next], 1)
+    let h = head_read(kids)!
+    if list.len(kids) > h.next and cmsder.is_context(kids[h.next], 1)
         return Err(CmsNotImplemented("authenticated attributes of AuthEnvelopedData"))
-    let mac = cmsder.octets(cmsder.member(kids, next, "the MAC")!)!
-    Ok(CmsAuthEnveloped { version: v, recipients: rs, eci: eci, mac: mac })
+    let mac = octets_at(kids, h.next, "the MAC")!
+    Ok(CmsAuthEnveloped { version: h.version, recipients: h.recipients, eci: h.eci, mac: mac })
 
 // ── opening a recipient ──────────────────────────────────────────────
 
@@ -214,6 +289,13 @@ fn prf_of(oid: Str) -> Result<Pbkdf2Prf, CmsError>
         "1.2.840.113549.2.11" => Ok(Pbkdf2HmacSha512)
         _                     => Err(CmsUnsupportedAlg(oid))
 
+fn prf_named(alg: DerAlg) -> Result<Pbkdf2Prf, CmsError>
+    prf_of(alg.oid)
+
+// The pseudorandom function an AlgorithmIdentifier names.
+fn prf_in(n: DerNode) -> Result<Pbkdf2Prf, CmsError>
+    and_then(cmsder.alg_of(n), prf_named)
+
 // The key-encryption key a PasswordRecipientInfo derives: PBKDF2 over the
 // password with the salt, count and PRF of its parameters, as long as the
 // key of the cipher its key encryption algorithm names.  The count is the
@@ -226,14 +308,15 @@ fn password_kek(r: CmsRecipient, password: Bytes, max_iterations: Int,
         None    => Err(CmsMalformed("the PBKDF2 parameters"))
         Some(p) =>
             let kids = cmsder.children(p)!
-            let salt = cmsder.octets(cmsder.member(kids, 0, "the salt")!)!
-            let count = cmsder.int_value(cmsder.member(kids, 1, "the iteration count")!)!
+            let sc = both(octets_at(kids, 0, "the salt"), int_at(kids, 1, "the iteration count"))!
+            let salt = sc.0
+            let count = sc.1
             var prf = Pbkdf2HmacSha1
             var at = 2
             if list.len(kids) > at and cmsder.is_universal(kids[at], 2)
                 at = 3
             if list.len(kids) > at
-                prf = prf_of(cmsder.alg_of(kids[at])!.oid)!
+                prf = prf_in(kids[at])!
             if count < 1 or count > max_iterations
                 return Err(CmsBadKey("the iteration count is ${count}, the limit is ${max_iterations}"))
             match pbkdf2params.allowing_below_floor(prf, count, klen)
@@ -279,14 +362,13 @@ pub fn decrypt_with_cek(msg: CmsEnveloped, cek: Bytes,
 // Decrypt with the KEK of the KEKRecipientInfo that names `key_id`.
 pub fn decrypt_with_kek(msg: CmsEnveloped, key_id: Bytes, kek: Bytes,
                         detached: ?Bytes) -> Result<Bytes, CmsError> []
-    let cek = cek_from_kek(msg.recipients, key_id, kek)!
-    cmsinfo.eci_decrypt(msg.eci, cek, detached)
+    and_then(cek_from_kek(msg.recipients, key_id, kek), cek => cmsinfo.eci_decrypt(msg.eci, cek, detached))
 
 // Decrypt with a password.
 pub fn decrypt_with_password(msg: CmsEnveloped, password: Bytes, max_iterations: Int,
                              detached: ?Bytes) -> Result<Bytes, CmsError> []
-    let cek = cek_from_password(msg.recipients, password, max_iterations)!
-    cmsinfo.eci_decrypt(msg.eci, cek, detached)
+    and_then(cek_from_password(msg.recipients, password, max_iterations),
+        cek => cmsinfo.eci_decrypt(msg.eci, cek, detached))
 
 // Decrypt an AuthEnvelopedData with the CEK itself.  The tag is checked
 // before any plaintext is produced.
@@ -315,14 +397,13 @@ pub fn auth_decrypt_with_cek(a: CmsAuthEnveloped, cek: Bytes,
 // Decrypt an AuthEnvelopedData with a KEK.
 pub fn auth_decrypt_with_kek(a: CmsAuthEnveloped, key_id: Bytes, kek: Bytes,
                              detached: ?Bytes) -> Result<Bytes, CmsError> []
-    let cek = cek_from_kek(a.recipients, key_id, kek)!
-    auth_decrypt_with_cek(a, cek, detached)
+    and_then(cek_from_kek(a.recipients, key_id, kek), cek => auth_decrypt_with_cek(a, cek, detached))
 
 // Decrypt an AuthEnvelopedData with a password.
 pub fn auth_decrypt_with_password(a: CmsAuthEnveloped, password: Bytes, max_iterations: Int,
                                   detached: ?Bytes) -> Result<Bytes, CmsError> []
-    let cek = cek_from_password(a.recipients, password, max_iterations)!
-    auth_decrypt_with_cek(a, cek, detached)
+    and_then(cek_from_password(a.recipients, password, max_iterations),
+        cek => auth_decrypt_with_cek(a, cek, detached))
 
 // ── writing ──────────────────────────────────────────────────────────
 

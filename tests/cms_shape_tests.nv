@@ -1,0 +1,124 @@
+// cms_shape_tests.nv — the refusal of a structure with a member missing or
+// of the wrong type, and which refusal is reported first when two members
+// are at fault.
+//
+// The readers take a structure apart in chained steps.  Each pair of
+// neighbouring members is read in order, so the refusal of the earlier member
+// is the one the caller sees, and the refusal of the later member is the one
+// reported when the earlier one is sound.  The messages are built from DER
+// pieces written out in the test.
+
+use std.test
+use std.bytes
+use cmserr
+use cmsoid
+use cmsder
+use cmsinfo
+use cmsenv
+use cmssigned
+
+fn said<T>(r: Result<T, CmsError>) -> Str
+    match r
+        Ok(_)  => "ok"
+        Err(e) => e.message()
+
+fn h(s: Str) -> Bytes
+    bytes.from_hex(s) ?? bytes.zeros(0)
+
+fn hex(b: Bytes) -> Str
+    bytes.to_hex(b)
+
+fn must(r: Result<Bytes, CmsError>) -> Bytes
+    match r
+        Ok(b)  => bytes.clone(b)
+        Err(e) =>
+            test.fail(e.message())
+            bytes.zeros(0)
+
+fn t(tag: Int, body: Str) -> Str
+    hex(cmsder.tlv(tag, h(body)))
+
+fn oidh(text: Str) -> Str
+    hex(must(cmsder.oid(text)))
+
+fn algh(text: Str) -> Str
+    t(48, oidh(text))
+
+fn algp(text: Str, params: Str) -> Str
+    t(48, oidh(text) + params)
+
+fn inth(n: Int) -> Str
+    hex(cmsder.int_u(n))
+
+fn octh(body: Str) -> Str
+    t(4, body)
+
+fn zeros(n: Int) -> Str
+    hex(bytes.zeros(n))
+
+// A ContentInfo of this type around a SEQUENCE of the members given.
+fn wrapped(type_oid: Str, inner: Str) -> Str
+    hex(must(cmsinfo.write(type_oid, h(t(48, inner)))))
+
+// An EncryptedContentInfo with AES-128-CBC and 32 bytes of ciphertext.
+fn eci_cbc() -> Str
+    t(48, oidh(OID_DATA) + algp(OID_AES128_CBC, octh(zeros(16))) + t(128, zeros(32)))
+
+fn read_env(recipient: Str) -> Str
+    said(cmsenv.enveloped_read(h(wrapped(OID_ENVELOPED_DATA, inth(2) + t(49, recipient) + eci_cbc()))))
+
+fn read_signed(signer: Str) -> Str
+    said(cmssigned.read(h(wrapped(OID_SIGNED_DATA, inth(1) + t(49, "") + t(48, oidh(OID_DATA)) + t(49, signer)))))
+
+// An EncryptedContentInfo with AES-128-GCM and these parameters, read from
+// its SEQUENCE.
+fn read_gcm(params: Str) -> Str
+    match cmsder.root(h(t(48, oidh(OID_DATA) + algp(OID_AES128_GCM, params))))
+        Ok(n)  => said(cmsinfo.eci_read(n))
+        Err(e) => e.message()
+
+@test
+fn test_gcm_parameters_report_the_earlier_member_first() [io]
+    test.case("a nonce and an ICV length")
+    test.assert_eq_str(read_gcm(t(48, octh(zeros(12)) + inth(16))), "ok")
+    test.case("the nonce alone")
+    test.assert_eq_str(read_gcm(t(48, octh(zeros(12)))), "ok")
+    test.case("no nonce")
+    test.assert_eq_str(read_gcm(t(48, "")), "cms: malformed structure: the nonce is missing")
+    test.case("an ICV length that is not an INTEGER")
+    test.assert_eq_str(read_gcm(t(48, octh(zeros(12)) + octh("10"))),
+        "cms: malformed structure: an INTEGER of up to four octets")
+    test.case("a nonce with a chunk of reserved length, and an ICV length that is not an INTEGER")
+    test.assert_eq_str(read_gcm(t(48, t(36, "04ff") + octh("10"))),
+        "cms: malformed structure: asn1: the reserved length byte 0xff at byte 31")
+
+@test
+fn test_a_key_encryption_recipient_reports_the_earlier_member_first() [io]
+    let id = t(48, octh("4b4b"))
+    test.case("the algorithm and the encrypted key")
+    test.assert_eq_str(read_env(t(162, inth(4) + id + algh(OID_AES128_WRAP) + octh(zeros(24)))), "ok")
+    test.case("no encrypted key")
+    test.assert_eq_str(read_env(t(162, inth(4) + id + algh(OID_AES128_WRAP))),
+        "cms: malformed structure: the encrypted key is missing")
+    test.case("no algorithm and no encrypted key")
+    test.assert_eq_str(read_env(t(162, inth(4) + id)),
+        "cms: malformed structure: the key encryption algorithm is missing")
+    test.case("an algorithm that is not a SEQUENCE and no encrypted key")
+    test.assert_eq_str(read_env(t(162, inth(4) + id + "0500")),
+        "cms: malformed structure: a primitive value has no members")
+
+@test
+fn test_a_signer_reports_the_earlier_member_first() [io]
+    let sid = t(48, "3000" + inth(1))
+    let head = inth(1) + sid + algh(OID_SHA256)
+    test.case("the signature algorithm and the signature")
+    test.assert_eq_str(read_signed(t(48, head + algh(OID_ECDSA_SHA256) + octh(zeros(8)))), "ok")
+    test.case("no signature")
+    test.assert_eq_str(read_signed(t(48, head + algh(OID_ECDSA_SHA256))),
+        "cms: malformed structure: the signature is missing")
+    test.case("no signature algorithm and no signature")
+    test.assert_eq_str(read_signed(t(48, head)),
+        "cms: malformed structure: the signature algorithm is missing")
+    test.case("a signature algorithm that is not a SEQUENCE and no signature")
+    test.assert_eq_str(read_signed(t(48, head + "0500")),
+        "cms: malformed structure: a primitive value has no members")

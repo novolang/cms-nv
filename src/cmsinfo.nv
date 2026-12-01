@@ -19,6 +19,59 @@ use cmsoid
 use cmsder
 use cmscrypto
 
+// ── chaining ─────────────────────────────────────────────────────────
+
+// The answer of `r` handed to the next step `f`, or the refusal of `r`.  A
+// chain of steps written with it propagates once, where each step written
+// with `!` propagates on its own.
+fn and_then<T, U>(r: Result<T, CmsError>, f: fn(T) -> Result<U, CmsError>) -> Result<U, CmsError>
+    match r
+        Err(e) => Err(e)
+        Ok(v)  => f(v)
+
+// Two independent steps.  Both read a value that is already in memory and
+// none has an effect, so the second is evaluated whether or not the first
+// refuses; the answer is the first refusal, as with `!` in order.
+fn both<A, B>(a: Result<A, CmsError>, b: Result<B, CmsError>) -> Result<(A, B), CmsError>
+    match a
+        Err(e) => Err(e)
+        Ok(x)  =>
+            match b
+                Err(e) => Err(e)
+                Ok(y)  => Ok((x, y))
+
+// The OBJECT IDENTIFIER at member `i` of `kids`, as dotted text.
+fn oid_at(kids: [DerNode], i: Int, what: Str) -> Result<Str, CmsError>
+    and_then(cmsder.member(kids, i, what), cmsder.oid_text)
+
+// The octets of the OCTET STRING at member `i` of `kids`.
+fn octets_at(kids: [DerNode], i: Int, what: Str) -> Result<Bytes, CmsError>
+    and_then(cmsder.member(kids, i, what), cmsder.octets)
+
+// The AlgorithmIdentifier at member `i` of `kids`.
+fn alg_at(kids: [DerNode], i: Int, what: Str) -> Result<DerAlg, CmsError>
+    and_then(cmsder.member(kids, i, what), cmsder.alg_of)
+
+// The members of the constructed value at member `i` of `kids`.
+fn kids_at(kids: [DerNode], i: Int, what: Str) -> Result<[DerNode], CmsError>
+    and_then(cmsder.member(kids, i, what), cmsder.children)
+
+// The first member of the constructed value `n`.
+fn first_of(n: DerNode, what: Str) -> Result<DerNode, CmsError>
+    and_then(cmsder.children(n), kids => cmsder.member(kids, 0, what))
+
+// The octets of the first member of the constructed value `n`.
+fn first_octets(n: DerNode, what: Str) -> Result<Bytes, CmsError>
+    and_then(first_of(n, what), cmsder.octets)
+
+// The members of `top`, refused unless it is a SEQUENCE.
+fn seq_members(top: DerNode, what: Str) -> Result<[DerNode], CmsError>
+    and_then(cmsder.expect(top, 16, what), cmsder.children)
+
+// The members of a SEQUENCE that is the whole of `src`.
+fn seq_kids(src: Bytes, what: Str) -> Result<[DerNode], CmsError>
+    and_then(cmsder.root(src), top => seq_members(top, what))
+
 // ── ContentInfo ──────────────────────────────────────────────────────
 
 // A ContentInfo: the dotted content type and the content value, if any.
@@ -28,17 +81,14 @@ pub struct CmsInfo
 
 // Read a ContentInfo.  BER is accepted, as a streaming encoder writes it.
 pub fn read(src: Bytes) -> Result<CmsInfo, CmsError> []
-    let top = cmsder.root(src)!
-    cmsder.expect(top, 16, "a ContentInfo")!
-    let kids = cmsder.children(top)!
-    let ct = cmsder.oid_text(cmsder.member(kids, 0, "the content type")!)!
+    let kids = seq_kids(src, "a ContentInfo")!
+    let ct = oid_at(kids, 0, "the content type")!
     if list.len(kids) == 1
         return Ok(CmsInfo { content_type: ct, content: None })
     let wrapper = kids[1]
     if not cmsder.is_context(wrapper, 0) or not wrapper.cons
         return Err(CmsMalformed("the content is under [0]"))
-    let inner = cmsder.children(wrapper)!
-    let value = cmsder.member(inner, 0, "the content")!
+    let value = first_of(wrapper, "the content")!
     Ok(CmsInfo { content_type: ct, content: Some(value) })
 
 // The content of a ContentInfo of this type, or the refusal.
@@ -49,19 +99,30 @@ pub fn content_of(info: CmsInfo, want: Str) -> Result<DerNode, CmsError> []
         None    => Err(CmsNoContent)
         Some(c) => Ok(c)
 
+fn content_info(o: Bytes, value: Bytes) -> Result<Bytes, CmsError>
+    Ok(cmsder.seq([o, cmsder.ctx(0, value)]))
+
 // A ContentInfo from a content type and an encoded content value.
 pub fn write(content_type: Str, value: Bytes) -> Result<Bytes, CmsError> []
-    let o = cmsder.oid(content_type)!
-    Ok(cmsder.seq([o, cmsder.ctx(0, value)]))
+    and_then(cmsder.oid(content_type), o => content_info(o, value))
+
+// The content of the ContentInfo in `src`, if it is of this type.
+fn content_in(src: Bytes, want: Str) -> Result<DerNode, CmsError>
+    and_then(read(src), info => content_of(info, want))
+
+// The members of the SEQUENCE that is the content of the ContentInfo in
+// `src`, if it is of this type.
+fn sd_kids(src: Bytes, want: Str, what: Str) -> Result<[DerNode], CmsError>
+    and_then(content_in(src, want), sd => seq_members(sd, what))
 
 // ── data ─────────────────────────────────────────────────────────────
 
+fn data_octets(c: DerNode) -> Result<Bytes, CmsError>
+    and_then(cmsder.expect(c, 4, "the data"), cmsder.octets)
+
 // The octets of a ContentInfo of type data.
 pub fn data_read(src: Bytes) -> Result<Bytes, CmsError> []
-    let info = read(src)!
-    let c = content_of(info, OID_DATA)!
-    cmsder.expect(c, 4, "the data")!
-    cmsder.octets(c)
+    and_then(content_in(src, OID_DATA), data_octets)
 
 // A ContentInfo of type data.
 pub fn data_write(payload: Bytes) -> Result<Bytes, CmsError> []
@@ -79,20 +140,17 @@ pub struct CmsDigested
 
 // Read a ContentInfo of type digested-data.
 pub fn digested_read(src: Bytes) -> Result<CmsDigested, CmsError> []
-    let info = read(src)!
-    let sd = cmsder.expect(content_of(info, OID_DIGESTED_DATA)!, 16, "the DigestedData")!
-    let kids = cmsder.children(sd)!
-    let alg = cmsder.alg_of(cmsder.member(kids, 1, "the digest algorithm")!)!
-    let eci = cmsder.children(cmsder.member(kids, 2, "the encapsulated content")!)!
-    let ct = cmsder.oid_text(cmsder.member(eci, 0, "the content type")!)!
+    let kids = sd_kids(src, OID_DIGESTED_DATA, "the DigestedData")!
+    let alg = alg_at(kids, 1, "the digest algorithm")!
+    let eci = kids_at(kids, 2, "the encapsulated content")!
+    let ct = oid_at(eci, 0, "the content type")!
     var body: ?Bytes = None
     if list.len(eci) > 1
         let wrapper = eci[1]
         if not cmsder.is_context(wrapper, 0)
             return Err(CmsMalformed("the content is under [0]"))
-        let inner = cmsder.children(wrapper)!
-        body = Some(cmsder.octets(cmsder.member(inner, 0, "the content")!)!)
-    let digest = cmsder.octets(cmsder.member(kids, 3, "the digest")!)!
+        body = Some(first_octets(wrapper, "the content")!)
+    let digest = octets_at(kids, 3, "the digest")!
     Ok(CmsDigested { digest_alg: alg.oid, content_type: ct, content: body, digest: digest })
 
 // Check the digest of the content, and answer the content.  `detached` is
@@ -115,16 +173,24 @@ pub fn digested_verify(d: CmsDigested, detached: ?Bytes) -> Result<Bytes, CmsErr
         return Err(CmsAuthFailed)
     Ok(body)
 
-// A ContentInfo of type digested-data over `payload`, with the content
-// encapsulated unless `detach`.
-pub fn digested_write(alg: Str, payload: Bytes, detach: Bool) -> Result<Bytes, CmsError> []
-    let digest = cmscrypto.digest_of(alg, payload)!
-    let ct = cmsder.oid(OID_DATA)!
+// The ContentInfo of a DigestedData whose content type and digest
+// algorithm are the encoded `ids`.
+fn digested_info(ids: (Bytes, Bytes), payload: Bytes, detach: Bool,
+                 digest: Bytes) -> Result<Bytes, CmsError>
+    let ct = ids.0
     var eci = cmsder.seq([ct])
     if not detach
         eci = cmsder.seq([ct, cmsder.ctx(0, cmsder.oct(payload))])
-    let body = cmsder.seq([cmsder.int_u(0), cmsder.alg_id(alg, None)!, eci, cmsder.oct(digest)])
-    write(OID_DIGESTED_DATA, body)
+    write(OID_DIGESTED_DATA, cmsder.seq([cmsder.int_u(0), ids.1, eci, cmsder.oct(digest)]))
+
+fn digested_with(alg: Str, payload: Bytes, detach: Bool, digest: Bytes) -> Result<Bytes, CmsError>
+    and_then(both(cmsder.oid(OID_DATA), cmsder.alg_id(alg, None)),
+        ids => digested_info(ids, payload, detach, digest))
+
+// A ContentInfo of type digested-data over `payload`, with the content
+// encapsulated unless `detach`.
+pub fn digested_write(alg: Str, payload: Bytes, detach: Bool) -> Result<Bytes, CmsError> []
+    and_then(cmscrypto.digest_of(alg, payload), digest => digested_with(alg, payload, detach, digest))
 
 // ── EncryptedContentInfo ─────────────────────────────────────────────
 
@@ -163,12 +229,22 @@ fn refuse_alg(alg: Str) -> CmsError
         return CmsNotImplemented("RC2-CBC content encryption: the registry has no RC2")
     CmsUnsupportedAlg(alg)
 
+// The integrity check value length of AES-GCM parameters: the member after
+// the nonce, and 12 when it is left out.
+fn gcm_icv(pk: [DerNode]) -> Result<Int, CmsError>
+    if list.len(pk) > 1
+        return cmsder.int_value(pk[1])
+    Ok(12)
+
+// The nonce and the ICV length of the AES-GCM parameters `p`.
+fn gcm_params(p: DerNode) -> Result<(Bytes, Int), CmsError>
+    and_then(cmsder.children(p), pk => both(octets_at(pk, 0, "the nonce"), gcm_icv(pk)))
+
 // Read an EncryptedContentInfo from its SEQUENCE.
 pub fn eci_read(n: DerNode) -> Result<CmsEci, CmsError> []
-    cmsder.expect(n, 16, "the EncryptedContentInfo")!
-    let kids = cmsder.children(n)!
-    let ct = cmsder.oid_text(cmsder.member(kids, 0, "the content type")!)!
-    let alg = cmsder.alg_of(cmsder.member(kids, 1, "the content encryption algorithm")!)!
+    let kids = seq_members(n, "the EncryptedContentInfo")!
+    let ct = oid_at(kids, 0, "the content type")!
+    let alg = alg_at(kids, 1, "the content encryption algorithm")!
     var iv = bytes.zeros(0)
     var icv = 0
     if enc_key_len(alg.oid) > 0
@@ -177,11 +253,9 @@ pub fn eci_read(n: DerNode) -> Result<CmsEci, CmsError> []
                 return Err(CmsMalformed("the content encryption parameters"))
             Some(p) =>
                 if is_gcm(alg.oid)
-                    let pk = cmsder.children(p)!
-                    iv = cmsder.octets(cmsder.member(pk, 0, "the nonce")!)!
-                    icv = 12
-                    if list.len(pk) > 1
-                        icv = cmsder.int_value(pk[1])!
+                    let gcm = gcm_params(p)!
+                    iv = bytes.clone(gcm.0)
+                    icv = gcm.1
                 else
                     iv = cmsder.octets(p)!
     else
@@ -214,6 +288,18 @@ pub fn eci_decrypt(e: CmsEci, cek: Bytes, detached: ?Bytes) -> Result<Bytes, Cms
                     ct = bytes.clone(x)
     cmscrypto.cbc_decrypt(cek, e.iv, ct)
 
+// The SEQUENCE of an EncryptedContentInfo whose content type and
+// algorithm are the encoded `ids`.
+fn eci_seq(ids: (Bytes, Bytes), detach: Bool, ct: Bytes) -> Result<Bytes, CmsError>
+    let head = [ids.0, ids.1]
+    if detach
+        return Ok(cmsder.seq(head))
+    Ok(cmsder.seq(list.concat(head, [cmsder.ctx_prim(0, ct)])))
+
+fn eci_with(alg: Str, iv: Bytes, detach: Bool, ct: Bytes) -> Result<Bytes, CmsError>
+    and_then(both(cmsder.oid(OID_DATA), cmsder.alg_id(alg, Some(cmsder.oct(iv)))),
+        ids => eci_seq(ids, detach, ct))
+
 // An EncryptedContentInfo of content type data, AES-CBC, with the
 // ciphertext encapsulated unless `detach`.
 pub fn eci_write(alg: Str, cek: Bytes, iv: Bytes, plain: Bytes,
@@ -222,11 +308,7 @@ pub fn eci_write(alg: Str, cek: Bytes, iv: Bytes, plain: Bytes,
         return Err(CmsUnsupportedAlg(alg))
     if bytes.len(cek) != enc_key_len(alg)
         return Err(CmsBadKey("the content key of ${alg} is ${enc_key_len(alg)} bytes"))
-    let ct = cmscrypto.cbc_encrypt(cek, iv, plain)!
-    let head = [cmsder.oid(OID_DATA)!, cmsder.alg_id(alg, Some(cmsder.oct(iv)))!]
-    if detach
-        return Ok(cmsder.seq(head))
-    Ok(cmsder.seq(list.concat(head, [cmsder.ctx_prim(0, ct)])))
+    and_then(cmscrypto.cbc_encrypt(cek, iv, plain), ct => eci_with(alg, iv, detach, ct))
 
 // ── encrypted-data ───────────────────────────────────────────────────
 
@@ -235,13 +317,17 @@ pub struct CmsEncrypted
     version: Int
     eci: CmsEci
 
+fn int_at(kids: [DerNode], i: Int, what: Str) -> Result<Int, CmsError>
+    and_then(cmsder.member(kids, i, what), cmsder.int_value)
+
+fn eci_at(kids: [DerNode], i: Int, what: Str) -> Result<CmsEci, CmsError>
+    and_then(cmsder.member(kids, i, what), eci_read)
+
 // Read a ContentInfo of type encrypted-data.
 pub fn encrypted_read(src: Bytes) -> Result<CmsEncrypted, CmsError> []
-    let info = read(src)!
-    let sd = cmsder.expect(content_of(info, OID_ENCRYPTED_DATA)!, 16, "the EncryptedData")!
-    let kids = cmsder.children(sd)!
-    let v = cmsder.int_value(cmsder.member(kids, 0, "the version")!)!
-    let eci = eci_read(cmsder.member(kids, 1, "the EncryptedContentInfo")!)!
+    let kids = sd_kids(src, OID_ENCRYPTED_DATA, "the EncryptedData")!
+    let v = int_at(kids, 0, "the version")!
+    let eci = eci_at(kids, 1, "the EncryptedContentInfo")!
     Ok(CmsEncrypted { version: v, eci: eci })
 
 // Decrypt an EncryptedData under the key the caller holds.
@@ -252,5 +338,5 @@ pub fn encrypted_decrypt(e: CmsEncrypted, key: Bytes,
 // A ContentInfo of type encrypted-data.
 pub fn encrypted_write(alg: Str, key: Bytes, iv: Bytes, plain: Bytes,
                        detach: Bool) -> Result<Bytes, CmsError> []
-    let eci = eci_write(alg, key, iv, plain, detach)!
-    write(OID_ENCRYPTED_DATA, cmsder.seq([cmsder.int_u(0), eci]))
+    and_then(eci_write(alg, key, iv, plain, detach),
+        eci => write(OID_ENCRYPTED_DATA, cmsder.seq([cmsder.int_u(0), eci])))

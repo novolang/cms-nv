@@ -5,6 +5,17 @@ All notable changes to cms-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.2 — 2026-12-02
+
+### Changed
+
+- The readers of ContentInfo, DigestedData, EncryptedData, SignedData, EnvelopedData and AuthEnvelopedData, the RSASSA-PSS parameters and the writers of the same messages take a structure apart in chained steps, where each step was a `!` of its own.  The `!` density of `src/` is 4.4 per 100 code lines, and the package passes the `idiom-bang` row of the shard audit.  No signature and no answer changes: a refusal has the same text and is chosen in the same order, as 22,400 messages, 22,384 of them damaged, read by 0.1.1 and by this release answer alike, and so do the writers of the digested-data, encrypted-data and signed-data messages.
+- The dependencies resolve to their current patch releases in `novo.lock`; the ranges are unchanged.
+
+### Added
+
+- `tests/cms_shape_tests.nv` pins the text of the refusal for AES-GCM parameters, a KEKRecipientInfo and a SignerInfo with a member missing or of the wrong type, and the order in which two faulty members are reported.  Measured line coverage of `src/` stays 100%.
+
 ## 0.1.1
 
 ### Changed
